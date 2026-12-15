@@ -10,6 +10,7 @@ from servers.vibration.dsp.fft_analysis import (
     compute_psd,
     compute_spectrogram,
     find_peaks_in_spectrum,
+    single_sided_amplitude,
 )
 from servers.vibration.dsp.envelope import (
     bandpass_filter,
@@ -68,6 +69,45 @@ class TestComputeFFT:
         for freq_hz, amplitude in ((0, 0.25), (50, 1.0), (120, 0.5)):
             idx = np.argmin(np.abs(freqs - freq_hz))
             assert mags[idx] == pytest.approx(amplitude, rel=1e-3)
+
+    @pytest.mark.parametrize("win", ["hann", "hamming", "blackman", "rectangular"])
+    def test_dc_and_nyquist_not_doubled(self, win):
+        # DC 0.3 plus a 0.7 tone exactly at Nyquist (fs/2): neither bin has a
+        # negative-frequency twin, so neither may be doubled.
+        n = 1024
+        signal = 0.3 + 0.7 * np.cos(np.pi * np.arange(n))
+        result = compute_fft(signal, SR, window=win)
+        freqs, mags = result["frequencies"], result["magnitude"]
+        assert freqs[0] == 0.0 and freqs[-1] == pytest.approx(SR / 2)
+        assert mags[0] == pytest.approx(0.3, rel=1e-9)
+        assert mags[-1] == pytest.approx(0.7, rel=1e-9)
+
+    def test_odd_n_fft_has_no_nyquist_bin(self):
+        # With an odd FFT length the last bin is below fs/2 and is doubled.
+        n = 1023
+        k = 511  # last rfft bin
+        signal = 0.4 * np.cos(2 * np.pi * k * np.arange(n) / n)
+        result = compute_fft(signal, SR, window="rectangular")
+        assert result["frequencies"][-1] < SR / 2
+        assert result["magnitude"][-1] == pytest.approx(0.4, rel=1e-9)
+
+    @pytest.mark.parametrize("win", ["hann", "hamming", "blackman", "rectangular"])
+    @pytest.mark.parametrize("n", [1, 2, 3])
+    def test_short_signal(self, win, n):
+        result = compute_fft(np.full(n, 0.8), SR, window=win)
+        mags = result["magnitude"]
+        assert np.all(np.isfinite(mags))
+        assert np.all(np.isfinite(result["magnitude_db"]))
+        assert mags[0] == pytest.approx(0.8)
+
+    def test_zero_sum_window_returns_zeros(self):
+        # np.hanning(2) is [0, 0]: no amplitude information and no ZeroDivision.
+        window = np.hanning(2)
+        assert np.sum(window) == 0.0
+        fft_vals = np.fft.rfft(np.array([1.0, -1.0]) * window)
+        with np.errstate(all="raise"):
+            amp = single_sided_amplitude(fft_vals, window, 2)
+        np.testing.assert_array_equal(amp, np.zeros(2))
 
     def test_frequency_resolution(self):
         result = compute_fft(SINE_50, SR)
